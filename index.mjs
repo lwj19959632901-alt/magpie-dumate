@@ -16,6 +16,8 @@
 //                 → Network (httpOnly cookies are required, so document.cookie
 //                 will NOT work); no DuMate install needed
 //   3. manual   — paste a "name=value; ..." cookie string directly
+//   4. enterprise — tenant workbench cookie (option `enterpriseBase`); same
+//                 gateway, X-Dumate-Prd-Source: enterprise instead of personal
 //
 // 0.3.0: cross-platform desktop paths, the real per-account model catalog and
 // V4.1 reasoning controls were fixed after RanceLee (公众号 HelloRanceLee)
@@ -36,10 +38,19 @@ const CONSOLE_BASE = "https://console.bce.baidu.com"
 const LOGIN_URL = "https://login.bce.baidu.com/?from=oa_dumate&redirect=https%3A%2F%2Fconsole.bce.baidu.com%2F"
 const GATEWAY_BASE = "https://dumate-svc.baidu.com/gateway/apis/v1"
 
+// Enterprise edition (企业版): signing in happens on the tenant's own workbench
+// host (a <slug>.dumate.cn origin), configured per plugin instance via the
+// `enterpriseBase` option. Both paths below are relative to that host and are
+// never used for a personal seat.
+const ENTERPRISE_USER_TOKEN_PATH = "/api/dumate-enterprise/app/v1/user_token"
+const ENTERPRISE_USER_PATH = "/api/dumate-enterprise/app/v1/user"
+const PERSONAL_TOKEN_PATH = "/api/dumate/app/token/get"
+
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DuMate/1.0.82 Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36"
 
 const TOKEN_TTL_MS = 60 * 60 * 1000 // refresh token hourly; server gives ~14h
+
 
 // Fallback model catalog (gateway has no /models endpoint). model-text is the
 // auto-routing alias the desktop app itself uses; the gateway resolves it to
@@ -195,9 +206,12 @@ function extractCsrfToken(cookies, hostname) {
 }
 
 // Parse a pasted "name=value; name2=value2" string into DuMate cookie objects.
-// Pasted strings carry no domain info; ".baidu.com" matches every host we call
-// (console.bce.baidu.com is a subdomain), which is exactly what we need.
-function parseCookieString(raw) {
+// Pasted strings carry no domain info; ".baidu.com" matches every host the
+// personal console path calls (console.bce.baidu.com is a subdomain). An
+// enterprise seat belongs to a different registrable domain, so it passes its
+// workbench host instead — otherwise buildCookieHeader would treat those
+// cookies as console cookies and send them there.
+function parseCookieString(raw, domain = ".baidu.com") {
   const out = []
   for (const part of String(raw ?? "").split(/;\s*/)) {
     const idx = part.indexOf("=")
@@ -206,7 +220,7 @@ function parseCookieString(raw) {
     let value = part.slice(idx + 1).trim()
     if (!name) continue
     if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1)
-    out.push({ name, value, domain: ".baidu.com" })
+    out.push({ name, value, domain })
   }
   return out
 }
@@ -216,7 +230,20 @@ function parseCookieString(raw) {
 // alongside the visible cookies. The browser method therefore asks for the
 // DevTools Network "Cookie" request header (or the Application panel export),
 // which includes httpOnly entries.
+// REQUIRED_COOKIES applies to the personal console only; an enterprise seat
+// carries the tenant's own cookie names instead.
 const REQUIRED_COOKIES = ["bce-sessionid"]
+
+// The enterprise workbench host, from the plugin option `enterpriseBase`.
+// Strictly https, a bare host (no path, no port, no credentials), and on
+// dumate.cn: the value is prefixed to every enterprise API path, so anything
+// looser — a typo, or a copied link from somewhere else — would point the
+// Cookie header at a host Baidu does not control.
+function enterpriseBaseOf(options) {
+  const raw = String(options?.enterpriseBase ?? "").trim().replace(/\/+$/, "")
+  if (!/^https:\/\/([A-Za-z0-9-]+\.)*dumate\.cn$/.test(raw)) return ""
+  return raw
+}
 
 // ---- Text safety for user-facing messages ----------------------------------
 
@@ -320,32 +347,91 @@ async function consolePost(path, body, cookies) {
   return payload?.result
 }
 
+// GET against an arbitrary {base}{path} with the raw cookie header, for the
+// enterprise edition whose APIs live on the tenant host instead of
+// console.bce.baidu.com. Same expired-session rules as consoleGet: a 3xx (login
+// redirect) or an HTML body means the seat died, and a 401 means the same thing
+// without ambiguity.
+async function endpointGet(url, cookieStr) {
+  const res = await fetch(url, {
+    headers: {
+      Cookie: cookieStr,
+      "User-Agent": UA,
+      Accept: "application/json",
+      Referer: `${new URL(url).origin}/`,
+    },
+    redirect: "manual",
+    signal: AbortSignal.timeout(20_000),
+  })
+  if (res.status >= 300 && res.status < 400) throw htmlSignInError()
+  // 401 first, whatever the body looks like: a gateway that answers with an
+  // empty body or plain "Unauthorized" is still a dead seat, and the JSON
+  // branch below would otherwise downgrade it to a generic error that magpie
+  // keeps retrying.
+  if (res.status === 401) throw htmlSignInError()
+  const text = await res.text()
+  let payload = null
+  try { payload = JSON.parse(text) } catch {}
+  if (payload === null || typeof payload !== "object") {
+    // A login page means the seat died. Only below 5xx, though: a 502/503
+    // HTML error page from a proxy is the service being down, not the cookie,
+    // and marking the account expired there would ask for a pointless re-login.
+    if (res.status < 500 && /登录|login|<!DOCTYPE|<html/i.test(text.slice(0, 500))) throw htmlSignInError()
+    throw new Error(`DuMate 接口 HTTP ${res.status} 非 JSON 响应`)
+  }
+  if (!res.ok) throw new Error(`DuMate 接口 HTTP ${res.status}`)
+  if (payload?.code !== undefined && payload?.code !== 0) throw consoleError(payload, `code=${payload.code}`)
+  return payload
+}
+
 // ---- Gateway token (single-flight cache) ------------------------------------
 
-const tokenCache = new Map() // cookieHeader -> { token, expiresAt, pending }
+const tokenCache = new Map() // endpoint + cookieHeader -> { token, expiresAt, pending }
 
-async function fetchGatewayToken(cookieHeader) {
-  const cached = tokenCache.get(cookieHeader)
+// Cache key: the endpoint is part of it, so a personal token is never served to
+// an enterprise account (or the reverse) even when the cookie header is equal.
+function gatewayTokenKey(cookieHeader, endpoint) {
+  const base = String(endpoint?.base ?? CONSOLE_BASE).replace(/\/+$/, "")
+  const path = String(endpoint?.path ?? PERSONAL_TOKEN_PATH)
+  return base + " " + path + "\u0000" + cookieHeader
+}
+
+async function fetchGatewayToken(cookieHeader, endpoint) {
+  const base = String(endpoint?.base ?? CONSOLE_BASE).replace(/\/+$/, "")
+  const path = String(endpoint?.path ?? PERSONAL_TOKEN_PATH)
+  const cacheKey = gatewayTokenKey(cookieHeader, endpoint)
+  const pendingKey = cacheKey + "\u0000pending"
+  const cached = tokenCache.get(cacheKey)
   if (cached && Date.now() < cached.expiresAt - 5 * 60_000) return cached
-  let pending = tokenCache.get(cookieHeader + "\u0000pending")
+  let pending = tokenCache.get(pendingKey)
   if (!pending) {
     pending = (async () => {
-      const result = await consoleGet("/api/dumate/app/token/get", cookieHeader)
+      // The personal endpoint answers {code, result} and keeps its exact
+      // error mapping (consoleGet). The enterprise endpoint answers a flat
+      // {token, expiredAt | expired_at} and is read directly.
+      const body = base === CONSOLE_BASE && path === PERSONAL_TOKEN_PATH
+        ? { result: await consoleGet(path, cookieHeader) }
+        : await endpointGet(base + path, cookieHeader)
+      const result = body?.result ?? body
       const token = String(result?.token ?? "")
       if (!token) throw new Error("DuMate 未返回 gateway token")
-      const expiresAt = result?.expired_at ? Date.parse(result.expired_at) : Date.now() + TOKEN_TTL_MS
+      const expiresAt = result?.expired_at
+        ? Date.parse(result.expired_at)
+        : result?.expiredAt
+          ? Date.parse(result.expiredAt)
+          : Date.now() + TOKEN_TTL_MS
       return { token, expiresAt: Number.isFinite(expiresAt) && expiresAt > Date.now() ? expiresAt : Date.now() + TOKEN_TTL_MS }
-    })().finally(() => tokenCache.delete(cookieHeader + "\u0000pending"))
-    tokenCache.set(cookieHeader + "\u0000pending", pending)
+    })().finally(() => tokenCache.delete(pendingKey))
+    tokenCache.set(pendingKey, pending)
   }
   const next = await pending
-  tokenCache.set(cookieHeader, next)
+  tokenCache.set(cacheKey, next)
   return next
 }
 
 // ---- Plugin ----------------------------------------------------------------
 
-export const DuMatePlugin = async (input = {}) => {
+export const DuMatePlugin = async (input = {}, options = {}) => {
   const consoleCookies = async (auth) => {
     if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) throw signInError(auth)
     return auth.cookies
@@ -455,6 +541,28 @@ export const DuMatePlugin = async (input = {}) => {
           }
         }
         const cookies = auth.cookies
+        // Enterprise seats carry the workbench host they signed in on; every
+        // enterprise call — token and gateway — is scoped to it.
+        const isEnterprise = auth?.enterprise === true
+        // Re-validated here, not only at sign-in: the stored value is a file on
+        // disk, and the cookie header is about to be sent to whatever host it
+        // names.
+        const entBase = enterpriseBaseOf(auth)
+        if (isEnterprise && !entBase) {
+          return {
+            baseURL: GATEWAY_BASE,
+            apiKey: "dumate",
+            async fetch() {
+              return new Response(
+                JSON.stringify({ error: { message: "企业版登录缺少工作台域名，请重新登录", type: "authentication_error" } }),
+                { status: 401, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" } },
+              )
+            },
+          }
+        }
+        const tokenEndpoint = isEnterprise
+          ? { base: entBase, path: ENTERPRISE_USER_TOKEN_PATH }
+          : undefined
         return {
           baseURL: GATEWAY_BASE,
           apiKey: "dumate",
@@ -480,7 +588,7 @@ export const DuMatePlugin = async (input = {}) => {
             bodyText = normalizeReasoningBody(bodyText)
             let cred
             try {
-              cred = await fetchGatewayToken(cookieHeaderOf(cookies))
+              cred = await fetchGatewayToken(cookieHeaderOf(cookies), tokenEndpoint)
             } catch (e) {
               const expired = e?.signIn === "expired"
               return new Response(
@@ -496,8 +604,12 @@ export const DuMatePlugin = async (input = {}) => {
             // without them, while deepseek/glm/kimi accept a bare token). The
             // desktop's own local proxy always sends these, so replicate them:
             // a real device id (skipped, never faked, when no desktop install
-            // exists) plus the personal-edition marker of this plugin's quota.
-            headers.set("X-Dumate-Prd-Source", "personal")
+            // exists) plus the edition marker of the seat's quota.
+            // The personal edition bills personal points; an enterprise seat
+            // must say so, because the gateway rejects a personal marker on an
+            // enterprise session with 401.
+            if (isEnterprise) headers.set("X-Dumate-Prd-Source", "enterprise")
+            else headers.set("X-Dumate-Prd-Source", "personal")
             const deviceId = deviceInstanceId()
             if (deviceId) headers.set("X-Dumate-Device-Id", deviceId)
             headers.delete("x-api-key")
@@ -513,7 +625,7 @@ export const DuMatePlugin = async (input = {}) => {
               redirect: "manual",
             })
             if ((res.status >= 300 && res.status < 400) || res.status === 401) {
-              tokenCache.delete(cookieHeaderOf(cookies))
+              tokenCache.delete(gatewayTokenKey(cookieHeaderOf(cookies), tokenEndpoint))
               return new Response(
                 JSON.stringify({ error: { message: "DuMate gateway token 已失效并清除缓存，请重试或重新登录", type: "authentication_error" } }),
                 { status: 401, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "expired" } },
@@ -533,6 +645,29 @@ export const DuMatePlugin = async (input = {}) => {
         }
         if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) {
           return { error: "没有登录信息，请先在 Magpie 登录", signIn: "kept" }
+        }
+        // Enterprise edition: the tenant's resource points live in its admin
+        // console, not in any API this plugin may read. What is worth showing
+        // is whether the workbench cookie still works — a 200 on the user
+        // endpoint is the only proof available.
+        if (auth.enterprise === true) {
+          const entBase = enterpriseBaseOf(auth)
+          if (!entBase) return { error: "企业版登录缺少工作台域名，请重新登录", signIn: "expired" }
+          try {
+            const payload = await endpointGet(entBase + ENTERPRISE_USER_PATH, cookieHeaderOf(auth.cookies))
+            const info = payload?.result ?? payload
+            return {
+              plan: "企业版 · " + cardText(info?.tenantName),
+              user: cardText(info?.displayName) || auth.name || "DuMate",
+              balance: "资源点见企业管理后台",
+              signIn: "kept",
+            }
+          } catch (e) {
+            return {
+              error: e?.signIn === "expired" ? "企业版登录态已失效" : (cardText(e?.message) || "企业用量查询失败"),
+              signIn: e?.signIn === "expired" ? "expired" : "kept",
+            }
+          }
         }
         try {
           const cookies = await consoleCookies(auth)
@@ -610,6 +745,11 @@ export const DuMatePlugin = async (input = {}) => {
         }
         if (auth?.type !== "oauth" || !Array.isArray(auth.cookies) || !auth.cookies.length) {
           return { outcome: "failed", message: "没有登录信息，请先在 Magpie 登录" }
+        }
+        // The enterprise edition has no personal check-in at all: asking the
+        // personal endpoint would only produce a misleading failure.
+        if (auth.enterprise === true) {
+          return { outcome: "inactive", message: "企业版账号不支持个人签到" }
         }
         const deadline = Date.now() + CHECKIN_BUDGET_MS
         try {
@@ -766,6 +906,66 @@ export const DuMatePlugin = async (input = {}) => {
             },
           }),
         },
+        {
+          type: "oauth",
+          label: "百度搭子企业版（企业工作台 Cookie）",
+          authorize: async () => {
+            const base = enterpriseBaseOf(options)
+            if (!base) {
+              return {
+                url: "",
+                instructions:
+                  "企业版需要先配置企业工作台地址：在插件选项里设置 {\"enterpriseBase\":\"<你的工作台域名>\"}" +
+                  "（协议必须是 https，例如 magpie plugin options dumate '{\"enterpriseBase\":\"...\"}'），再来登录。",
+                method: "code",
+                async callback() {
+                  return { type: "failed", error: "尚未配置企业工作台域名（插件选项 enterpriseBase），请先设置后再登录" }
+                },
+              }
+            }
+            return {
+              url: base + "/ent-app",
+              instructions:
+                "1. 点击上方链接打开企业工作台并登录。\n" +
+                "2. 登录后按 F12 打开 DevTools → Network（网络）面板，点任一发往该工作台域名的请求。\n" +
+                "3. 在 Request Headers（请求标头）里找到 Cookie 一行，右键 → Copy value（复制值），把整段粘贴到下方。\n" +
+                "（不要用 document.cookie：关键登录 Cookie 是 httpOnly，控制台拿不到）",
+              method: "code",
+              async callback(input) {
+                const raw = String(input ?? "").trim().replace(/^["']|["']$/g, "")
+                const cookies = parseCookieString(raw, "." + new URL(base).hostname)
+                // Enterprise cookie names differ from the personal console's,
+                // so only the shape can be checked here; the probe below is
+                // what actually proves the seat.
+                if (cookies.length < 2) return { type: "failed", error: "无法解析 Cookie 字符串，请粘贴请求头里 Cookie 整行的值" }
+                const header = cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+                let payload = null
+                try {
+                  payload = await endpointGet(base + ENTERPRISE_USER_PATH, header)
+                } catch (e) {
+                  return { type: "failed", error: `企业 Cookie 验证失败：${e?.message ?? e}。请重新登录并复制新的 Cookie` }
+                }
+                const info = payload?.result ?? payload
+                return {
+                  type: "success",
+                  access: "cookie:" + header,
+                  refresh: "",
+                  expires: 0,
+                  source: "enterprise",
+                  enterprise: true,
+                  enterpriseBase: base,
+                  // The same person can hold a personal seat and an enterprise
+                  // seat (same bceAccountId, two quota pools). Magpie keys
+                  // accounts by accountId, so an enterprise seat needs its own
+                  // key or signing in would overwrite the personal sign-in.
+                  accountId: "ent:" + String(info?.tenantId || info?.bceAccountId || info?.userId || PROVIDER_NAME),
+                  name: cardText(info?.displayName) || cardText(info?.tenantName) || "",
+                  cookies,
+                }
+              },
+            }
+          },
+        },
       ],
     },
   }
@@ -776,6 +976,7 @@ export default DuMatePlugin
 // Test hooks: pure helpers exported for unit tests (no network).
 export const _internal = {
   parseCookieString,
+  enterpriseBaseOf,
   buildCookieHeader,
   extractCsrfToken,
   readDesktopLogin,

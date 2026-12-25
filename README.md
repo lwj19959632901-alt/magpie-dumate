@@ -4,6 +4,7 @@ OpenCode & Magpie provider plugin for **Baidu DuMate（百度搭子，qianfan �
 
 把 DuMate 账号的个人模型积分额度接入 Magpie：登录后即可在任意 agent 里使用
 `dumate/model-text`（智能路由）等模型，调用消耗 DuMate 积分。
+企业版（企业工作台账号）同样支持，见下文「企业版」。
 
 ## 致谢：0.3.0 的问题发现与方案来源
 
@@ -50,11 +51,12 @@ OpenCode & Magpie provider plugin for **Baidu DuMate（百度搭子，qianfan �
   token 自动缓存与续期（服务端有效期约 14 小时，插件每小时主动刷新）。
 - **每日签到**：magpie `checkin` hook，自动领取每日登录积分（数额以接口差额实时计算，Settings → Usage → Plugins 开关）。
 - **余额展示**：magpie `usage` hook，在 Usage 页显示剩余/总积分、最近到期积分包。
-- **三种登录方式**：
+- **四种登录方式**：
   1. 桌面端登录态复用（读取本机 `qianfan-desktop-app/auth.json` + `.cookie-key`，**只读**）
   2. 浏览器登录（无需安装 DuMate：打开 login.bce.baidu.com 登录后，从 DevTools → Network
      复制请求头的 `Cookie` 整行——关键 Cookie 是 httpOnly，`document.cookie` 拿不到）
   3. 手动粘贴 Cookie 字符串
+  4. 企业版（企业工作台 Cookie，需先在插件选项配置 `enterpriseBase`，见下文「企业版」）
 - **图标**：magpie 有**两条互不相通的取图路径**，两处都要给，少一处就有地方是空框：
 
   | 显示位置 | 取图来源 | 本插件的声明处 |
@@ -168,8 +170,44 @@ nothing is installed"），所以以后改 `index.mjs` 只要重载就生效，�
 2. **浏览器登录**（免装 DuMate）：打开登录链接 → 登录跳转到 console.bce.baidu.com 后，F12 → Network 面板 → 任一请求的 Request Headers 里复制 **Cookie 整行值** 粘贴。
    注意：关键登录 Cookie（BDUSS/STOKEN/bce-sessionid）是 httpOnly，`document.cookie` 拿不到，必须用 Network 面板的请求头。
 3. **手动粘贴 Cookie 串**：同上来源，需包含 `bce-sessionid`。
+4. **企业版登录**：见下一节「企业版」，需要先配置企业工作台域名。
 
 登录后 Cookie 过期时（约几周）：方式 1 重新执行 `magpie plugin login dumate` 即可（若 DuMate 客户端重新登录过，插件 refresh 会自动跟随新 Cookie）；方式 2/3 需重新复制粘贴。
+
+## 企业版
+
+企业版走的是企业工作台（`https://<slug>.dumate.cn` 这类租户域名），Cookie 与个人版
+（console.bce.baidu.com）完全不同，凭据链路是：
+
+```
+工作台 Cookie → GET {企业域名}/user_token（约 14 小时有效）
+              → 同一个网关 https://dumate-svc.baidu.com/gateway/apis/v1/chat/completions
+                并带 X-Dumate-Prd-Source: enterprise
+```
+
+网关是同一个，但**企业版令牌与个人令牌互不通用**：企业 seat 必须带
+`X-Dumate-Prd-Source: enterprise`，带 `personal` 会被网关 401；反之个人 seat 也只认 `personal`。
+插件按 seat 里的 `enterprise` 字段区分两条链路（token 缓存也按端点隔离，不会串）。
+
+### 配置
+
+先给插件设置企业工作台域名（协议必须是 `https`，末尾斜杠会被忽略）：
+
+```bash
+magpie plugin options dumate '{"enterpriseBase":"https://<slug>.dumate.cn"}'
+```
+
+然后在 `magpie plugin login dumate` 里选「百度搭子企业版（企业工作台 Cookie）」：
+打开 `{enterpriseBase}/ent-app` 登录后，从 DevTools → Network 复制任一请求的
+**Cookie 整行值** 粘贴（企业 Cookie 名与个人版不同，且关键项是 httpOnly，
+`document.cookie` 拿不到）。插件会用 `{enterpriseBase}/user` 探测一次，成功才收下。
+
+### 与个人版的差异
+
+- **没有个人签到**：`checkin` 对企业 seat 直接返回 `inactive`（企业版没有个人签到），不发起任何请求。
+- **余额**：企业资源点在企业管理后台，插件侧拿不到数字；Usage 页只显示
+  `资源点见企业管理后台`，以及当前登录的企业名/显示名。
+- **登录态校验**：`{enterpriseBase}/user` 返回 401 或 302 到百度登录页即视为失效，提示重新登录。
 
 ## 测试
 
@@ -274,7 +312,7 @@ V4.1 的推理档位统一为 `none / low / high / max`，插件只对 `deepseek
   `magpie-dumate/models.snapshot.json`（权限 0600）。里面只有模型元数据，
   不含 Cookie、token、apiKey、源文件路径或任何 endpoint。`index.mjs` 依然零写文件调用，
   「插件只读 DuMate 登录态」的承诺不变。
-- 三个出站请求（token/积分 ×2 + 聊天）都用 `redirect: "manual"`：绝不带 Cookie / gateway token
+- 四个出站请求（token/积分 ×2 + 企业端点 + 聊天）都用 `redirect: "manual"`：绝不带 Cookie / gateway token
   跟随重定向，同时保留 3xx 响应并判为登录失效。直接用 `redirect: "error"` 会让坏凭据
   退化成普通 502、丢掉 `signIn=expired`——这个回归是本次全量测试抓到后修掉的。
   聊天请求还校验目标必须是官方 chat 端点，其他地址返回 400。
@@ -344,7 +382,7 @@ V4.1 的推理档位统一为 `none / low / high / max`，插件只对 `deepseek
 - **区分显示名与真实 API id**：`glm-5` 这类别名在名称里标注 `(API: model-text)`。
 - **V4.1 推理档位**：`reasoning.mjs` 让 `none` 显式关闭思考、`low` 归一为 `high`，
   `high / max` 保留；只作用于 `deepseek-v41-flash`，其他模型与非 JSON 请求不改写。
-- **请求面收窄**：三个出站请求都用 `redirect: "manual"`（不跟随、保留 3xx）；loader 校验
+- **请求面收窄**：四个出站请求都用 `redirect: "manual"`（不跟随、保留 3xx）；loader 校验
   目标必须是官方 chat 端点，其他地址返回 400，避免 gateway token 被带到别处。
 - 🔴 **全量测试抓到并修掉一处自身回归**：最初按参考实现写的是 `redirect: "error"`，
   `test-concurrency` 的坏凭据用例立刻从 401 变成 502（`expected 401 got 502`）——
